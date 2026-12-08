@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 
 from telethon.tl.types import ButtonTypeDefault, InlineButtonTypeCallback
 
@@ -47,29 +48,60 @@ def links(message):
 
 
 def vacancy_choices(message, urls, is_allowed):
-    import re
-
     buttons = [
         button for row in message.buttons or [] for button in row if supported(button)
     ]
     if len(buttons) == len(urls) == 1:
         return [(buttons[0].text, urls[0])]
 
-    def normalize(value):
-        return " ".join(re.sub(r"^\s*\d+[.)]\s*", "", value).casefold().split())
-
     counts = {}
     for button in buttons:
-        name = normalize(button.text)
+        name = normalize_title(button.text)
         counts[name] = counts.get(name, 0) + 1
     titles = {}
     for entity, title in getattr(message, "get_entities_text", lambda: [])():
         url = getattr(entity, "url", None)
         if url and is_allowed(url):
-            titles.setdefault(normalize(title), set()).add(url)
+            titles.setdefault(normalize_title(title), set()).add(url)
     choices = []
     for button in buttons:
-        matches = titles.get(normalize(button.text), set())
-        if len(matches) == 1 and counts[normalize(button.text)] == 1:
+        matches = titles.get(normalize_title(button.text), set())
+        if len(matches) == 1 and counts[normalize_title(button.text)] == 1:
             choices.append((button.text, next(iter(matches))))
     return choices
+
+
+def normalize_title(value):
+    return " ".join(re.sub(r"^\s*\d+[.)]\s*", "", value).casefold().split())
+
+
+def vacancy_menu_prompt(message):
+    text = " ".join((message.raw_text or "").casefold().split())
+    return "по какой из них" in text or "выберите вакансию" in text
+
+
+def vacancy_summaries(message):
+    """Read numbered description blocks from the recruiter's vacancy menu."""
+    if not vacancy_menu_prompt(message):
+        return {}
+    text = re.split(
+        r"(?im)^\s*вы всегда можете сменить вакансию", message.raw_text, maxsplit=1
+    )[0]
+    headings = list(re.finditer(r"(?m)^[ \t]*\d+[.)][ \t]+([^\n]+)\n", text))
+    blocks = {}
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        description = text[heading.end() : end].strip()
+        blocks.setdefault(normalize_title(heading[1]), []).append(description)
+    buttons = [b.text for row in message.buttons or [] for b in row if supported(b)]
+    names = [normalize_title(button) for button in buttons]
+    return {
+        button: blocks[name][0]
+        for button, name in zip(buttons, names)
+        if names.count(name) == 1 and len(blocks.get(name, [])) == 1 and blocks[name][0]
+    }
+
+
+def summary_identity(button, description):
+    content = normalize_title(button) + "\n" + " ".join(description.casefold().split())
+    return hashlib.sha256(content.encode()).hexdigest()

@@ -115,8 +115,11 @@ class ServicesProvider(Provider):
         materials: MaterialService,
         config: InterviewConfig,
         feedback: FeedbackService,
+        queue: QueueService,
     ) -> InterviewService:
-        return InterviewService(telegram, store, model, materials, config, feedback)
+        return InterviewService(
+            telegram, store, model, materials, config, feedback, queue
+        )
 
     queue = provide(QueueService)
 

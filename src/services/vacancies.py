@@ -90,6 +90,15 @@ def extract_text(body: bytes) -> str:
     soup = BeautifulSoup(body, "html.parser")
     for tag in soup(["script", "style", "nav", "footer", "header"]):
         tag.decompose()
+    description = soup.select_one('[data-qa="vacancy-description"]')
+    if description is not None:
+        heading = soup.find("h1")
+        text = (
+            (heading.get_text(" ", strip=True) + "\n") if heading else ""
+        ) + description.get_text("\n", strip=True)
+        if not 150 <= len(text) <= 30_000:
+            raise ValueError("Не удалось извлечь текст вакансии. Используй /addtext.")
+        return text
     content = soup.find("main") or soup.find("article")
     heading = soup.find("h1")
     if heading:

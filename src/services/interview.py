@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import random
 from datetime import UTC, datetime
 
 from src.config.config import InterviewConfig
@@ -14,6 +15,7 @@ from src.services.feedback import (
     five_star_button,
 )
 from src.services.materials import MaterialService
+from src.services.queue import QueueService
 from src.userbot.services.telegram import TelegramGateway
 from src.userbot.utils.messages import find_button, fingerprint, supported
 
@@ -33,10 +35,14 @@ class InterviewService:
         materials: MaterialService,
         config: InterviewConfig,
         feedback: FeedbackService | None = None,
+        queue: QueueService | None = None,
     ):
         self.telegram, self.store, self.model = telegram, store, model
         self.materials, self.config = materials, config
         self.feedback = feedback or FeedbackService(telegram, store, config)
+        self.queue = queue
+        self._scanned_menu = None
+        self._menu_reset = False
         self.active = False
         self.epoch = 0
         self.mode = "draft"
@@ -76,8 +82,20 @@ class InterviewService:
                     )
                 return
             self._menu_wait = None
+        recent = await self.telegram.recent(30)
+        menu = latest_menu(recent)
+        if self.mode == "auto" and self.queue and menu is not None:
+            key = fingerprint(menu)
+            if key != self._scanned_menu:
+                await self.queue.scan(messages=[menu])
+                if token != self.epoch or not self.active:
+                    return
+                self._scanned_menu = key
+                log.info("Current vacancy page synchronized with queue")
         queued = [j for j in self.store.jobs if j["status"] == "queued"]
         if not queued:
+            if self.mode == "auto" and self.queue and await self._advance_menu(token):
+                return
             self.pause()
             await self.telegram.notify("Очередь завершена.")
             return
@@ -86,7 +104,9 @@ class InterviewService:
             if token != self.epoch or not self.active:
                 return
             try:
-                message, button = await resolve_card(self.telegram, self.store, job)
+                message, button = await resolve_card(
+                    self.telegram, self.store, job, recent=recent
+                )
             except CardUnavailable:
                 unavailable.append(job)
                 log.info(
@@ -115,17 +135,26 @@ class InterviewService:
                 f"Отложено недоступных карточек: {len(unavailable)}. "
                 "Они остаются в очереди; запускаю следующую доступную вакансию."
             )
-        latest = await self.telegram.recent(1)
+        latest = await self.telegram.recent(30 if job.get("summary_id") else 1)
         if token != self.epoch or not self.active:
             return
+        if job.get("summary_id"):
+            current_menu = latest_menu(latest)
+            if current_menu is None or fingerprint(current_menu) != fingerprint(
+                message
+            ):
+                self.wake()
+                return
+        saved = job.get("suspended_interview") or {}
         current = {
             "job": job["key"],
             # Include edits to the last existing message, but ignore its old content.
             "watermark": max(0, latest[0].id - 1) if latest else 0,
-            "history": [],
+            "history": saved.get("history", []),
             "processed": [fingerprint(latest[0])] if latest else [],
             "pending": None,
-            "answers": 0,
+            "answers": saved.get("answers", 0),
+            "awaiting_intro": True,
             "phase": "clicking",
             "last_progress_at": datetime.now(UTC).timestamp(),
         }
@@ -140,6 +169,8 @@ class InterviewService:
             return
         await button.click()
         self._visited_pages.clear()
+        self._menu_reset = False
+        job.pop("suspended_interview", None)
         current["phase"] = "interview"
         await self.store.save()
         await self.telegram.notify(f"Начато: {job['button']}. Режим {self.mode}.")
@@ -159,15 +190,61 @@ class InterviewService:
             if not any(
                 b.text == "Далее" and supported(b) for row in menu.buttons for b in row
             ):
+                if (
+                    self.queue
+                    and not self._menu_reset
+                    and any(
+                        b.text == "Назад" and supported(b)
+                        for row in menu.buttons
+                        for b in row
+                    )
+                ):
+                    self._menu_reset = True
+                    self._menu_wait = (fingerprint(menu), datetime.now(UTC).timestamp())
+                    await self.telegram.send("/change_vacancy")
+                    self.wake()
+                    return True
                 return False
             button = find_button(menu, "Далее")
             self._menu_wait = (fingerprint(menu), datetime.now(UTC).timestamp())
             log.info("No queued vacancy on current page; requesting next menu page")
             await button.click()
         else:
+            self._menu_reset = True
             self._menu_wait = (None, datetime.now(UTC).timestamp())
             log.info("Requesting fresh vacancy menu before next interview")
             await self.telegram.send("/change_vacancy")
+        self.wake()
+        return True
+
+    async def _suspend_for_menu(self, messages) -> bool:
+        current = self.current
+        menu = latest_menu(messages)
+        if (
+            self.mode != "auto"
+            or not current
+            or current["phase"] != "interview"
+            or not current["answers"]
+            or current.get("awaiting_intro")
+            or menu is None
+            or menu.id <= current["watermark"] + 1
+            or any(completed(m.raw_text) for m in messages if not m.out)
+            or any(
+                e["role"] == "recruiter" and completed(e["text"])
+                for e in current["history"]
+            )
+            or five_star_button(messages)
+        ):
+            return False
+        job = next(j for j in self.store.jobs if j["key"] == current["job"])
+        job["suspended_interview"] = dict(current)
+        job["status"] = "queued"
+        self.store.current = None
+        self._menu_wait = None
+        self._visited_pages.clear()
+        self._menu_reset = False
+        await self.store.save()
+        log.info("Recruiter returned vacancy menu; interview saved for continuation")
         self.wake()
         return True
 
@@ -192,14 +269,17 @@ class InterviewService:
                 "Вопрос обновился: старый черновик удалён. /retry — подготовить новый ответ."
             )
         self._cancel_send.clear()
-        if self.config.send_delay:
+        delay = self.config.send_delay
+        if self.config.send_delay_max is not None:
+            delay = random.uniform(delay, self.config.send_delay_max)
+        if delay:
             log.info(
                 "Answer ready; waiting %.1f seconds before sending",
-                self.config.send_delay,
+                delay,
             )
             try:
                 await asyncio.wait_for(
-                    self._cancel_send.wait(), timeout=self.config.send_delay
+                    self._cancel_send.wait(), timeout=delay
                 )
                 log.info("Scheduled send cancelled; draft retained")
                 return False
@@ -229,6 +309,7 @@ class InterviewService:
         current["history"].append({"role": "candidate", "text": text})
         current["pending"] = None
         current["answers"] += 1
+        current.pop("awaiting_intro", None)
         current["last_progress_at"] = datetime.now(UTC).timestamp()
         current["phase"] = "interview"
         await self.store.save()
@@ -250,11 +331,37 @@ class InterviewService:
             self.pause()
             return
         messages = await self.telegram.pending(current["watermark"])
+        if await self._suspend_for_menu(messages):
+            return
         incoming = [
             m
             for m in reversed(messages)
             if not m.out and fingerprint(m) not in current["processed"]
         ]
+        job = next(j for j in self.store.jobs if j["key"] == current["job"])
+        # Selection can edit or repost the menu before the interview greeting.
+        # Ignore navigation only; later menus during an interview still need review.
+        menu_updates = [
+            m
+            for m in incoming
+            if latest_menu([m]) is not None
+            and (
+                m.id == job["message_id"]
+                or current.get("awaiting_intro")
+                or (
+                    not current["answers"]
+                    and not current["history"]
+                    and any(
+                        later.id > m.id and later.raw_text and not later.buttons
+                        for later in incoming
+                    )
+                )
+            )
+        ]
+        if menu_updates:
+            current["processed"].extend(fingerprint(m) for m in menu_updates)
+            incoming = [m for m in incoming if m not in menu_updates]
+            await self.store.save()
         terminal = any(completed(m.raw_text) for m in messages if not m.out)
         terminal = terminal or any(
             entry["role"] == "recruiter" and completed(entry["text"])
@@ -284,7 +391,7 @@ class InterviewService:
                 await self.store.save()
             idle = max(0, now - current["last_progress_at"])
             if idle >= self.config.response_timeout:
-                if not current["answers"]:
+                if not current["answers"] or current.get("awaiting_intro"):
                     raise RecruiterResponseTimeout(
                         f"Рекрутер не прислал новых сообщений за {int(idle)} с. "
                         "/resume — продолжить ожидание, /status — состояние."
@@ -331,7 +438,6 @@ class InterviewService:
                 "Нет текстового вопроса. Проверь вложения в чате.", attention=True
             )
             return
-        job = next(j for j in self.store.jobs if j["key"] == current["job"])
         token = self.epoch
         log.info("Recruiter messages received: %d; preparing answer", len(incoming))
         texts = [m.raw_text for m in incoming]
@@ -432,9 +538,19 @@ class InterviewService:
         await self.materials.get()
         if self.current and self.current["phase"] == "rating":
             await self.feedback.reconcile_rating()
+        if (
+            self.current
+            and self.current["phase"] == "interview"
+            and self.mode == "auto"
+        ):
+            await self._suspend_for_menu(
+                await self.telegram.pending(self.current["watermark"])
+            )
         if self.current is None:
             self._menu_wait = None
             self._visited_pages.clear()
+            self._menu_reset = False
+            self._scanned_menu = None
         if (
             self.current
             and self.current["phase"] == "interview"

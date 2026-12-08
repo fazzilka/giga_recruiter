@@ -5,7 +5,7 @@ import tomllib
 from pathlib import Path
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
@@ -31,10 +31,17 @@ class AlertConfig(BaseModel):
 class InterviewConfig(BaseModel):
     max_answers: int = Field(default=30, ge=1)
     debounce: float = Field(default=0.6, ge=0)
-    send_delay: float = Field(default=30, ge=0)
+    send_delay: float = Field(default=30, ge=0, allow_inf_nan=False)
+    send_delay_max: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     feedback_wait: float = Field(default=2, ge=0)
     reconciliation_interval: float = Field(default=30, gt=0)
     response_timeout: float = Field(default=180, gt=0)
+
+    @model_validator(mode="after")
+    def validate_send_delay_range(self):
+        if self.send_delay_max is not None and self.send_delay_max < self.send_delay:
+            raise ValueError("send_delay_max должен быть не меньше send_delay.")
+        return self
 
 
 class Config(BaseModel):
@@ -43,7 +50,7 @@ class Config(BaseModel):
     codex: CodexConfig = Field(default_factory=CodexConfig)
     alerts: AlertConfig = Field(default_factory=AlertConfig)
     interview: InterviewConfig = Field(default_factory=InterviewConfig)
-    vacancy_hosts: set[str] = {"rabota.sber.ru"}
+    vacancy_hosts: set[str] = {"rabota.sber.ru", "hh.ru"}
 
     @property
     def state_dir(self) -> Path:
@@ -68,6 +75,7 @@ class Config(BaseModel):
             "CODEX_TIMEOUT": ("codex", "timeout"),
             "MAX_ANSWERS": ("interview", "max_answers"),
             "SEND_DELAY_SECONDS": ("interview", "send_delay"),
+            "SEND_DELAY_MAX_SECONDS": ("interview", "send_delay_max"),
             "MESSAGE_DEBOUNCE": ("interview", "debounce"),
             "RECONCILIATION_INTERVAL": ("interview", "reconciliation_interval"),
             "RECRUITER_RESPONSE_TIMEOUT": ("interview", "response_timeout"),

@@ -99,3 +99,26 @@ async def test_missing_redirect_location():
             await VacancyService(http, {"rabota.sber.ru"}).text(
                 "https://rabota.sber.ru/1"
             )
+
+
+def test_hh_description_excludes_navigation_and_recommended_jobs():
+    body = (
+        "<html><body><nav>Вход и регистрация</nav><main>"
+        '<h1>AutoQA</h1><div data-qa="vacancy-description">'
+        "<p>Обязанности: "
+        + "Тестировать LLM и писать автотесты на Python. "
+        * 8
+        + "</p></div><section>Другие вакансии и рекомендации</section>"
+        "</main></body></html>"
+    ).encode()
+    text = extract_text(body)
+    assert text.startswith("AutoQA")
+    assert "Тестировать LLM" in text
+    assert "Другие вакансии" not in text
+    assert "регистрация" not in text
+
+
+def test_default_vacancy_hosts_include_hh():
+    from src.config import Config
+
+    assert "hh.ru" in Config().vacancy_hosts

@@ -244,7 +244,7 @@ async def test_stale_source_does_not_click(setup):
     app, client, store = setup
     store.current = None
     store.jobs[0]["status"] = "queued"
-    client.get_messages.side_effect = [message(1, "Карточка изменилась"), []]
+    client.get_messages.side_effect = [[message(1, "Карточка изменилась")]]
     await app.start_next()
     assert app.current is None
     assert not app.active
@@ -261,7 +261,7 @@ async def test_click_failure_recorded_before_network(setup):
     source = message(1, "Карточка", [[button]])
     store.current = None
     store.jobs[0]["status"] = "queued"
-    client.get_messages.side_effect = [source, [source], [source]]
+    client.get_messages.side_effect = [[source], [source]]
     with pytest.raises(OSError):
         await app.start_next()
     assert (await reload_store(store)).current["phase"] == "clicking"
@@ -487,6 +487,34 @@ async def test_send_delay_waits_before_sending(setup):
     started = time.monotonic()
     assert await app.send_pending()
     assert time.monotonic() - started >= 0.03
+    client.send_message.assert_awaited_once_with("target", "Ответ", parse_mode=None)
+
+
+@pytest.mark.parametrize("delay", [60, 117.5, 180])
+async def test_send_delay_uses_sample_from_configured_range(
+    setup, monkeypatch, caplog, delay
+):
+    import logging
+    import random
+
+    app, client, _ = setup
+    app.config.send_delay = 60
+    app.config.send_delay_max = 180
+    app.current["pending"] = "Ответ"
+    app.current["processed"] = [fingerprint(message())]
+
+    def choose_delay(minimum, maximum):
+        assert (minimum, maximum) == (60, 180)
+        return delay
+
+    async def elapsed():
+        raise TimeoutError
+
+    monkeypatch.setattr(random, "uniform", choose_delay)
+    monkeypatch.setattr(app._cancel_send, "wait", elapsed)
+    with caplog.at_level(logging.INFO, logger="recruiter.interview"):
+        assert await app.send_pending()
+    assert f"waiting {delay:.1f} seconds before sending" in caplog.text
     client.send_message.assert_awaited_once_with("target", "Ответ", parse_mode=None)
 
 
@@ -866,7 +894,7 @@ async def test_start_refreshes_edited_card_for_same_vacancy(setup):
     store.current = None
     store.jobs[0].update(status="queued", url="https://rabota.sber.ru/search/123")
     card, btn = linked_card(1, "2. Data Analyst", 123)
-    client.get_messages.side_effect = [card, [card], [card]]
+    client.get_messages.side_effect = [[card], [card]]
     await app.start_next()
     assert store.current is not None
     assert store.jobs[0]["button"] == "2. Data Analyst"
@@ -883,7 +911,7 @@ async def test_start_finds_same_vacancy_in_new_menu(setup):
     store.jobs[0].update(status="queued", url="https://rabota.sber.ru/search/123")
     old, old_btn = linked_card(1, "1. Other vacancy", 999)
     fresh, fresh_btn = linked_card(20, "4. Data Analyst", 123)
-    client.get_messages.side_effect = [old, [fresh, old], [fresh]]
+    client.get_messages.side_effect = [[fresh, old], [fresh]]
     await app.start_next()
     assert store.jobs[0]["message_id"] == 20
     assert store.jobs[0]["button"] == "4. Data Analyst"
@@ -897,7 +925,7 @@ async def test_changed_card_for_other_vacancy_is_not_clicked(setup):
     store.current = None
     store.jobs[0].update(status="queued", url="https://rabota.sber.ru/search/123")
     wrong, btn = linked_card(1, "Data Analyst", 999)
-    client.get_messages.side_effect = [wrong, [wrong]]
+    client.get_messages.side_effect = [[wrong]]
     await app.start_next()
     notice = client.send_message.call_args.args[1]
     assert "Data Analyst" in notice
@@ -1780,3 +1808,365 @@ async def test_recover_unfinished_rejects_question_already_answered_in_telegram(
         )
     assert store.current is None
     assert job["status"] == "done"
+
+
+async def test_large_queue_uses_one_menu_snapshot_before_selecting_job(setup):
+    app, client, store = setup
+    store.current = None
+    store.jobs[0].update(status="queued", url="https://rabota.sber.ru/search/123")
+    fresh, button = linked_card(50, "ML Engineer", 999)
+    for vacancy_id in range(200, 220):
+        await store.add(
+            {
+                "message_id": vacancy_id,
+                "button": "Missing",
+                "url": f"https://rabota.sber.ru/search/{vacancy_id}",
+                "text": "Python",
+                "source_hash": "old",
+            }
+        )
+    await store.add(
+        {
+            "message_id": 50,
+            "button": button.text,
+            "url": "https://rabota.sber.ru/search/999",
+            "text": "Python",
+            "source_hash": fingerprint(fresh),
+        }
+    )
+
+    async def read(target, *, ids=None, limit=None, min_id=0):
+        if client.get_messages.await_count > 3:
+            raise AssertionError("Queue search exhausted Telegram request budget")
+        return None if ids is not None else [fresh]
+
+    client.get_messages.side_effect = read
+    await app.start_next()
+    assert store.current["job"] == "50:ML Engineer"
+    assert store.jobs[0]["status"] == "queued"
+    button.click.assert_awaited_once()
+
+
+@pytest.mark.parametrize("source_id", [9, 10])
+async def test_edited_selected_menu_does_not_block_interview_greeting(setup, source_id):
+    app, client, store = setup
+    app.mode = "auto"
+    old, _ = linked_card(10, "1. Data Analyst", 123)
+    edited, menu_button = linked_card(
+        10, "2. Data Analyst", 123, text="Выберите вакансию: обновлённое меню"
+    )
+    store.jobs[0]["message_id"] = source_id
+    app.current["watermark"] = 8
+    app.current["processed"] = [fingerprint(old)]
+    greeting = message(11, "Удобно сейчас ответить на вопросы?")
+    client.get_messages.return_value = [greeting, edited]
+    await app.tick()
+    assert app.active
+    assert app.current["answers"] == 1
+    assert app.current["history"][0] == {
+        "role": "recruiter",
+        "text": greeting.raw_text,
+    }
+    menu_button.click.assert_not_awaited()
+
+
+async def test_auto_discovers_new_vacancy_without_scan_command(setup):
+    from src.services.queue import QueueService
+
+    app, client, store = setup
+    store.current = None
+    store.jobs[0]["status"] = "done"
+    app.mode = "auto"
+    fresh, choose = linked_card(50, "Python developer", 999)
+    client.get_messages.return_value = [fresh]
+    vacancies = SimpleNamespace(
+        hosts={"rabota.sber.ru"}, text=AsyncMock(return_value="Python " * 50)
+    )
+    app.queue = QueueService(app.telegram, store, vacancies)
+    await app.start_next()
+    assert app.current is not None
+    assert app.current["job"] == "50:Python developer"
+    choose.click.assert_awaited_once()
+    assert store.jobs[0]["status"] == "done"
+
+
+async def test_returned_menu_preserves_interview_and_reselects_without_skip(setup):
+    app, client, store = setup
+    app.mode = "auto"
+    job = store.jobs[0]
+    job["url"] = "https://rabota.sber.ru/search/123"
+    app.current["answers"] = 2
+    app.current["history"] = [{"role": "candidate", "text": "Подтверждённый ответ"}]
+    app.current["blocked_reason"] = "Уточни формат"
+    menu, choose = linked_card(20, "2. Data Analyst", 123)
+    client.get_messages.return_value = [menu]
+    await app.resume()
+    assert app.current is None
+    assert job["status"] == "queued"
+    assert job["suspended_interview"]["answers"] == 2
+    await app.tick()
+    assert app.current["answers"] == 2
+    assert app.current["history"] == [
+        {"role": "candidate", "text": "Подтверждённый ответ"}
+    ]
+    assert not app.current.get("blocked_reason")
+    assert app.current["watermark"] == 19
+    choose.click.assert_awaited_once()
+
+
+async def test_auto_search_wraps_from_last_page_to_first_once(setup):
+    from src.services.queue import QueueService
+
+    app, client, store = setup
+    store.current = None
+    store.jobs[0].update(status="queued", url="https://rabota.sber.ru/search/123")
+    app.mode = "auto"
+    last, wrong = linked_card(20, "Other job", 999)
+    back = SimpleNamespace(
+        text="Назад",
+        button=KeyboardButton("Назад", InlineButtonTypeCallback(b"back")),
+        click=AsyncMock(),
+    )
+    last.buttons.append([back])
+    store.jobs.append(
+        {"key": "done", "status": "done", "url": "https://rabota.sber.ru/search/999"}
+    )
+    visible = [last]
+
+    async def read(*args, **kwargs):
+        return list(visible)
+
+    client.get_messages.side_effect = read
+    app.queue = QueueService(
+        app.telegram, store, SimpleNamespace(hosts={"rabota.sber.ru"}, text=AsyncMock())
+    )
+    await app.start_next()
+    assert app.active
+    assert app.current is None
+    assert any(
+        c.args[:2] == ("target", "/change_vacancy")
+        for c in client.send_message.call_args_list
+    )
+    first, choose = linked_card(30, "Data Analyst", 123)
+    visible[:] = [first]
+    await app.start_next()
+    choose.click.assert_awaited_once()
+    wrong.click.assert_not_awaited()
+
+
+async def test_menu_after_terminal_message_finishes_without_suspension(setup):
+    app, client, store = setup
+    app.mode = "auto"
+    app.current["answers"] = 2
+    menu, choose = linked_card(20, "Next job", 999)
+    client.get_messages.return_value = [menu, message(19, "Интервью завершено.")]
+    await app.tick()
+    assert app.current is None
+    assert store.jobs[0]["status"] == "done"
+    assert "suspended_interview" not in store.jobs[0]
+    choose.click.assert_not_awaited()
+
+
+async def test_pause_during_automatic_discovery_prevents_selection(setup):
+    from src.services.queue import QueueService
+
+    app, client, store = setup
+    app.mode = "auto"
+    store.current = None
+    store.jobs[0]["status"] = "done"
+    fresh, choose = linked_card(50, "Python developer", 999)
+    client.get_messages.return_value = [fresh]
+
+    async def download(url):
+        app.pause()
+        return "Python " * 50
+
+    app.queue = QueueService(
+        app.telegram,
+        store,
+        SimpleNamespace(
+            hosts={"rabota.sber.ru"},
+            text=download,
+        ),
+    )
+    await app.start_next()
+    assert not app.active
+    assert app.current is None
+    choose.click.assert_not_awaited()
+
+
+async def test_resumed_interview_ignores_reposted_menu_before_greeting(setup):
+    app, client, store = setup
+    app.mode = "auto"
+    store.current = None
+    job = store.jobs[0]
+    job.update(status="queued", url="https://rabota.sber.ru/search/123")
+    job["suspended_interview"] = {
+        "answers": 2,
+        "history": [{"role": "candidate", "text": "Ранее ответил"}],
+    }
+    menu, _ = linked_card(20, "Data Analyst", 123)
+    client.get_messages.return_value = [menu]
+    await app.start_next()
+    reposted, choose = linked_card(21, "Data Analyst", 123)
+    client.get_messages.return_value = [reposted, menu]
+    await app.tick()
+    assert app.active
+    assert app.current is not None
+    greeting = message(22, "Удобно продолжить интервью?")
+    client.get_messages.return_value = [greeting, reposted, menu]
+    await app.tick()
+    assert app.current["answers"] == 3
+    choose.click.assert_not_awaited()
+
+
+async def test_auto_selects_hh_vacancy_and_reports_unlinked_button(setup, caplog):
+    from telethon.tl.types import MessageEntityTextUrl
+
+    from src.services.queue import QueueService
+
+    app, client, store = setup
+    store.current = None
+    store.jobs[0]["status"] = "done"
+    app.mode = "auto"
+    card, choose = linked_card(50, "1. AutoQA", 999)
+    unlinked = SimpleNamespace(
+        text="2. Python разработчик",
+        button=KeyboardButton(
+            "2. Python разработчик", InlineButtonTypeCallback(b"python")
+        ),
+        click=AsyncMock(),
+    )
+    card.buttons.append([unlinked])
+    card.get_entities_text = lambda: [
+        (MessageEntityTextUrl(0, 6, "https://hh.ru/vacancy/139607451"), "AutoQA")
+    ]
+    client.get_messages.return_value = [card]
+    app.queue = QueueService(
+        app.telegram,
+        store,
+        SimpleNamespace(
+            hosts=Config().vacancy_hosts,
+            text=AsyncMock(return_value="Python " * 50),
+        ),
+    )
+    await app.start_next()
+    assert app.current is not None
+    assert store.jobs[-1]["url"] == "https://hh.ru/vacancy/139607451"
+    choose.click.assert_awaited_once()
+    unlinked.click.assert_not_awaited()
+    assert "without matching links" in caplog.text
+
+
+@pytest.mark.parametrize("with_link", [False, True])
+async def test_auto_interview_uses_telegram_description_when_full_text_unavailable(
+    setup, with_link
+):
+    import httpx
+
+    from src.services.queue import QueueService
+
+    app, client, store = setup
+    store.current = None
+    store.jobs[0].update(status="queued", url="https://rabota.sber.ru/search/4560871")
+    app.mode = "auto"
+    title = "Python разработчик"
+    description = "Вас ждёт разработка backend-сервисов на Python и интеграция с LLM."
+    card, choose = linked_card(
+        50,
+        f"4. {title}",
+        999,
+        text=f"Выберите вакансию\n\n4. {title}\n{description}\n\n"
+        "Вы всегда можете сменить вакансию в меню.",
+    )
+    if not with_link:
+        card.get_entities_text = lambda: []
+    client.get_messages.return_value = [card]
+    fetch = AsyncMock(side_effect=httpx.ReadTimeout("Test timeout"))
+    app.queue = QueueService(
+        app.telegram, store, SimpleNamespace(hosts=Config().vacancy_hosts, text=fetch)
+    )
+
+    await app.start_next()
+
+    assert app.current["job"] == f"50:4. {title}"
+    assert store.jobs[0]["status"] == "queued"
+    assert store.jobs[-1]["text"] == f"4. {title}\n{description}"
+    assert fetch.await_count == int(with_link)
+    choose.click.assert_awaited_once()
+
+
+async def test_unlinked_vacancy_survives_renumbering_and_is_not_readded_after_completion(
+    setup,
+):
+    from src.services.queue import QueueService
+
+    app, client, store = setup
+    store.current = None
+    store.jobs[0]["status"] = "done"
+    app.mode = "auto"
+    fetch = AsyncMock()
+    queue = QueueService(
+        app.telegram, store, SimpleNamespace(hosts=Config().vacancy_hosts, text=fetch)
+    )
+    description = "Разработка Python-сервисов для команды аналитики."
+
+    def menu(mid, number, text=description):
+        label = f"{number}. Python разработчик"
+        card, choose = linked_card(
+            mid, label, 999, text=f"Выберите вакансию\n\n{label}\n{text}"
+        )
+        card.get_entities_text = lambda: []
+        return card, choose
+
+    old, old_button = menu(50, 4)
+    await queue.scan(messages=[old])
+    different, wrong_button = menu(
+        51, 1, "Разработка Python-сервисов для команды продаж."
+    )
+    client.get_messages.return_value = [different]
+    await app.start_next()
+    assert app.current is None
+    wrong_button.click.assert_not_awaited()
+
+    app.active = True
+    fresh, fresh_button = menu(52, 1)
+    client.get_messages.return_value = [fresh]
+    await app.start_next()
+    assert app.current["job"] == "50:4. Python разработчик"
+    old_button.click.assert_not_awaited()
+    fresh_button.click.assert_awaited_once()
+
+    store.jobs[-1]["status"] = "done"
+    reposted, _ = menu(53, 3)
+    await queue.scan(messages=[reposted])
+    assert len(store.jobs) == 2
+    fetch.assert_not_awaited()
+
+
+async def test_auto_checks_unlinked_card_again_before_clicking(setup):
+    from src.services.queue import QueueService
+
+    app, client, store = setup
+    store.current = None
+    store.jobs[0]["status"] = "done"
+    app.mode = "auto"
+    title = "1. Python разработчик"
+    card, choose = linked_card(
+        50,
+        title,
+        999,
+        text=f"Выберите вакансию\n\n{title}\nРазработка Python-сервисов.",
+    )
+    card.get_entities_text = lambda: []
+    client.get_messages.side_effect = [[card], [message(51, "Список обновляется")]]
+    app.queue = QueueService(
+        app.telegram,
+        store,
+        SimpleNamespace(hosts=Config().vacancy_hosts, text=AsyncMock()),
+    )
+    await app.start_next()
+    assert app.current is None
+    assert store.jobs[-1]["status"] == "queued"
+    assert app.wakeup.is_set()
+    choose.click.assert_not_awaited()

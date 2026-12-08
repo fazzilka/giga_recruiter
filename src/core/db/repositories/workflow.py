@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from src.core.db.db import Database
-from src.core.vacancies import vacancy_identity
+from src.core.vacancies import same_vacancy
 
 
 class WorkflowRepository:
@@ -40,15 +40,7 @@ class WorkflowRepository:
 
     async def add(self, job: dict) -> bool:
         key = f"{job['message_id']}:{job['button']}"
-        if any(
-            item["key"] == key
-            or (
-                job.get("url")
-                and item.get("url")
-                and vacancy_identity(job["url"]) == vacancy_identity(item["url"])
-            )
-            for item in self.jobs
-        ):
+        if any(item["key"] == key or same_vacancy(item, job) for item in self.jobs):
             return False
         self.jobs.append({**job, "key": key, "status": "queued"})
         await self.save()

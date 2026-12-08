@@ -10,3 +10,11 @@ def vacancy_identity(url):
         if match
         else (parsed.hostname, parsed.path.rstrip("/"))
     )
+
+
+def same_vacancy(left, right):
+    if left.get("url") and right.get("url"):
+        return vacancy_identity(left["url"]) == vacancy_identity(right["url"])
+    return bool(
+        left.get("summary_id") and left["summary_id"] == right.get("summary_id")
+    )

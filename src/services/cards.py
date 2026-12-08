@@ -5,7 +5,15 @@ from urllib.parse import urlsplit
 
 from src.core.vacancies import vacancy_identity
 from src.services.vacancies import allowed_url
-from src.userbot.utils.messages import find_button, fingerprint, links, vacancy_choices
+from src.userbot.utils.messages import (
+    find_button,
+    fingerprint,
+    links,
+    summary_identity,
+    vacancy_choices,
+    vacancy_menu_prompt,
+    vacancy_summaries,
+)
 
 log = logging.getLogger("recruiter.cards")
 
@@ -42,8 +50,7 @@ def latest_menu(messages):
     message = max((m for m in messages if not m.out), key=lambda m: m.id, default=None)
     if message is None or not message.buttons:
         return None
-    text = " ".join((message.raw_text or "").casefold().split())
-    if "по какой из них" in text or "выберите вакансию" in text:
+    if vacancy_menu_prompt(message):
         return message
     if hasattr(message, "get_entities_text"):
         urls = links(message)
@@ -52,9 +59,10 @@ def latest_menu(messages):
     return None
 
 
-async def resolve_card(telegram, store, job):
-    original = await telegram.message(job["message_id"])
-    recent = await telegram.recent(30)
+async def resolve_card(telegram, store, job, *, recent=None):
+    if recent is None:
+        recent = await telegram.recent(30)
+    original = next((m for m in recent[:1] if m.id == job["message_id"]), None)
     menu = latest_menu(recent)
     if menu is not None:
         original = menu
@@ -68,12 +76,24 @@ async def resolve_card(telegram, store, job):
         and fingerprint(original) == job["source_hash"]
     ):
         return original, find_button(original, job["button"])
-    if job.get("url"):
-        button = matched_button(job, original)
-        if button is not None:
-            bind_card(job, original, button.text)
-            await store.save()
-            return original, button
+    button = matched_button(job, original)
+    if (
+        button is None
+        and original is not None
+        and job.get("summary_id")
+        and not job.get("url")
+    ):
+        matches = [
+            name
+            for name, description in vacancy_summaries(original).items()
+            if summary_identity(name, description) == job["summary_id"]
+        ]
+        if len(matches) == 1:
+            button = find_button(original, matches[0])
+    if button is not None:
+        bind_card(job, original, button.text)
+        await store.save()
+        return original, button
     raise CardUnavailable(
         f"Исходная карточка изменилась или недоступна. Не найдена актуальная карточка вакансии «{job['button']}»"
         + (f" ({job['url']})" if job.get("url") else "")

@@ -343,10 +343,21 @@ async def test_full_two_vacancy_workflow_with_real_di_and_database(tmp_path):
             await service.tick()
             assert service.current is None
         await service.tick()
+        assert service.active  # Auto mode discovers the next menu before stopping.
+        assert any(
+            c.args[:2] == ("Giga_recruiter_bot", "/change_vacancy")
+            for c in client.send_message.call_args_list
+        )
+        cards[200].raw_text = "Выберите вакансию"
+        cards[200].get_entities_text = lambda: []
+        incoming[:] = [cards[200]]
+        await service.tick()
         assert not service.active
         assert all(job["status"] == "done" for job in store.jobs)
         replies = [
-            call for call in client.send_message.call_args_list if call.args[0] != "me"
+            call
+            for call in client.send_message.call_args_list
+            if call.args[0] != "me" and call.args[1] != "/change_vacancy"
         ]
         assert len(replies) == 2
         restored = WorkflowRepository(store.database)
